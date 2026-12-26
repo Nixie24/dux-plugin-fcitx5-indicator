@@ -1,4 +1,5 @@
 import QtQuick
+import Quickshell
 import Quickshell.Services.SystemTray
 import qs.Common
 import qs.Services
@@ -28,8 +29,10 @@ PluginComponent {
     property bool pollingStopped: false
     property string imUnique: ""
     property string imLang: ""
+    property bool rimeAscii: false
 
-    readonly property bool active: fcitxRunning && fcitxState === 2
+    readonly property bool isRime: imUnique === "rime"
+    readonly property bool active: fcitxRunning && (isRime ? !rimeAscii : fcitxState === 2)
     readonly property color stateColor: active ? Theme.primary : Theme.surfaceVariantText
     readonly property int glyphSize: Theme.barIconSize(barThickness, -4, barConfig?.maximizeWidgetIcons, (barConfig?.iconScale ?? 1.0) * iconScale)
 
@@ -70,7 +73,7 @@ PluginComponent {
             return "language";
 
         const unique = (imUnique || "").toLowerCase();
-        const lang = (imLang || "").toLowerCase().split(/[-_]/)[0];
+        const lang = isRime ? (rimeAscii ? "en" : "zh") : (imLang || "").toLowerCase().split(/[-_]/)[0];
 
         if (!lang)
             return "language";
@@ -173,24 +176,241 @@ PluginComponent {
             const im = JSON.parse(stdout).data;
             root.imUnique = im[0] || "";
             root.imLang = im[5] || "";
+            if (root.imUnique === "rime") {
+                // Rime handles both Chinese and English in one input method; CurrentInputMethodInfo cannot tell them apart, so query rime ascii_mode instead
+                Proc.runCommand("fcitx5Indicator.pollRimeAscii", ["busctl", "--user", "call", "org.fcitx.Fcitx5", "/rime", "org.fcitx.Fcitx.Rime1", "IsAsciiMode"], (out, code) => root.applyRimeAscii(out, code), 40, 3000, root);
+            } else {
+                root.rimeAscii = false;
+            }
         } catch (e) {
             // Keep the last known input method if the payload is malformed.
         }
     }
 
-    function toggleActive() {
-        Proc.runCommand("fcitx5Indicator.toggle", ["fcitx5-remote", "-t"], () => root.poll(), 40, 3000, root);
+    function applyRimeAscii(stdout, exitCode) {
+        if (exitCode !== 0 || !stdout)
+            return;
+        root.rimeAscii = /\btrue\b/.test(stdout);
     }
 
-    function retry() {
-        root.failedPolls = 0;
-        if (root.pollingStopped)
-            root.pollingStopped = false;
-        else
-            root.poll();
-    }
+    popoutWidth: Theme.iconButtonSize * 8
+    popoutHeight: 0
 
-    pillClickAction: () => root.fcitxRunning ? root.toggleActive() : root.retry()
+    popoutContent: Component {
+        PopoutComponent {
+            id: popRoot
+
+            property var parentPopout: null
+            property var groupNames: []
+            property string activeGroup: ""
+            property var groupItems: []
+            property var catalog: ({})
+
+            function refresh() {
+                if (!Fcitx5Service.configurable)
+                    return;
+                Fcitx5Service.request("availableIMs", null, (result, error) => {
+                    if (error || !result)
+                        return;
+                    const map = {};
+                    for (const im of result.inputMethods)
+                        map[im.uniqueName] = im;
+                    popRoot.catalog = map;
+                }, true);
+                Fcitx5Service.request("getGroups", null, (result, error) => {
+                    if (error || !result)
+                        return;
+                    popRoot.groupNames = result.groups;
+                    popRoot.activeGroup = result.current;
+                    popRoot.loadGroup(result.current);
+                }, true);
+            }
+
+            function loadGroup(name) {
+                Fcitx5Service.request("getGroup", {
+                    "name": name
+                }, (result, error) => {
+                    if (error || !result)
+                        return;
+                    popRoot.groupItems = result.items;
+                }, true);
+            }
+
+            function imName(unique) {
+                return Fcitx5Service.displayName(catalog[unique]?.name, unique);
+            }
+
+            function selectIM(name) {
+                Fcitx5Service.request("setCurrentIM", {
+                    "name": name
+                }, (result, error) => {
+                    if (error)
+                        return;
+                    Fcitx5Service.currentIM = name;
+                    popRoot.closePopout?.();
+                });
+            }
+
+            function selectGroup(name) {
+                if (name === popRoot.activeGroup)
+                    return;
+                Fcitx5Service.request("switchGroup", {
+                    "name": name
+                }, (result, error) => {
+                    if (error)
+                        return;
+                    popRoot.refresh();
+                    Fcitx5Service.resolve();
+                });
+            }
+
+            // fcitx5 only exports its status area actions (e.g. schema switches) in the tray menu, after the IMs and before
+            // the fixed Restart / Settings / Exit entries.
+            readonly property var menuEntries: menuOpener.children ? menuOpener.children.values : []
+            readonly property var actionEntries: menuEntries.slice(0, Math.max(0, menuEntries.length - 3)).filter(entry => !entry.isSeparator && !entry.hasChildren && entry.buttonType !== 2)
+
+            Component.onCompleted: refresh()
+
+            Connections {
+                target: popRoot.parentPopout
+                ignoreUnknownSignals: true
+                function onOpened() {
+                    popRoot.refresh();
+                }
+            }
+
+            QsMenuOpener {
+                id: menuOpener
+
+                menu: (popRoot.parentPopout?.shouldBeVisible ?? false) ? (Fcitx5Service.fcitxItem?.menu ?? null) : null
+            }
+
+            Column {
+                id: contentColumn
+
+                width: parent.width
+                spacing: PopoutMetrics.contentGap
+
+                DDropdown {
+                    width: parent.width
+                    dropdownWidth: width
+                    visible: popRoot.groupNames.length > 1
+                    options: popRoot.groupNames
+                    optionValues: popRoot.groupNames
+                    currentValue: popRoot.activeGroup
+                    Accessible.name: I18n.tr("Group", "fcitx5 input method group")
+                    onValueChanged: value => popRoot.selectGroup(value)
+                }
+
+                Column {
+                    id: imList
+
+                    width: parent.width
+                    spacing: Theme.groupedListGap
+
+                    Repeater {
+                        id: imRepeater
+
+                        model: popRoot.groupItems
+
+                        DListItem {
+                            required property var modelData
+                            required property int index
+
+                            width: imList.width
+                            isSelected: modelData.name === Fcitx5Service.currentIM
+                            firstInGroup: index === 0
+                            lastInGroup: index === imRepeater.count - 1
+                            Accessible.name: popRoot.imName(modelData.name)
+                            onClicked: popRoot.selectIM(modelData.name)
+
+                            StyledText {
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.leftMargin: Theme.spacingL
+                                anchors.rightMargin: Theme.spacingL
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: popRoot.imName(parent.modelData.name)
+                                font.pixelSize: Theme.fontSizeMedium
+                                color: parent.contentColor
+                                elide: Text.ElideRight
+                            }
+                        }
+                    }
+                }
+
+                Column {
+                    id: actionList
+
+                    width: parent.width
+                    visible: popRoot.actionEntries.length > 0
+                    spacing: Theme.groupedListGap
+
+                    Repeater {
+                        id: actionRepeater
+
+                        model: popRoot.actionEntries
+
+                        DListItem {
+                            required property var modelData
+                            required property int index
+
+                            width: actionList.width
+                            enabled: modelData.enabled
+                            isSelected: modelData.buttonType !== 0 && modelData.checkState === 2
+                            firstInGroup: index === 0
+                            lastInGroup: index === actionRepeater.count - 1
+                            Accessible.name: modelData.text
+                            onClicked: modelData.triggered()
+
+                            StyledText {
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.leftMargin: Theme.spacingL
+                                anchors.rightMargin: Theme.spacingL
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: parent.modelData.text
+                                font.pixelSize: Theme.fontSizeMedium
+                                color: parent.contentColor
+                                elide: Text.ElideRight
+                            }
+                        }
+                    }
+                }
+
+                DListItem {
+                    width: parent.width
+                    visible: Fcitx5Service.configurable
+                    Accessible.name: I18n.tr("Input method settings", "button in the input method bar popout")
+                    onClicked: {
+                        popRoot.closePopout?.();
+                        PopoutService.openSettingsWithTab("fcitx5");
+                    }
+
+                    Row {
+                        anchors.left: parent.left
+                        anchors.leftMargin: Theme.spacingL
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: Theme.spacingS
+
+                        DIcon {
+                            name: "settings"
+                            size: Theme.iconSizeSmall
+                            color: parent.parent.contentColor
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+
+                        StyledText {
+                            text: I18n.tr("Input method settings", "button in the input method bar popout")
+                            font.pixelSize: Theme.fontSizeMedium
+                            color: parent.parent.contentColor
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     property Component indicatorPill: Component {
         DIcon {
