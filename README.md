@@ -10,6 +10,8 @@ An indicator that shows the active Fcitx5 input method as a Material Symbols lan
 
 The plugin runs `StartupCheck.qml` before it is enabled and refuses to load if either tool is missing.
 
+The pill hides itself while the **inlineKeyboard** plugin's on-screen keyboard is open and reappears when it closes.
+
 ## Installation
 
 Copy or symlink this directory into the DMS plugin directory:

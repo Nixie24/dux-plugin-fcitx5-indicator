@@ -30,9 +30,26 @@ PluginComponent {
     property string imUnique: ""
     property string imLang: ""
     property bool rimeAscii: false
+    property bool inlineKeyboardOpen: PluginService.getGlobalVar("inlineKeyboard", "open", false)
 
     readonly property bool isRime: imUnique === "rime"
     readonly property bool active: fcitxRunning && (isRime ? !rimeAscii : fcitxState === 2)
+
+    // Hide the pill while the inlineKeyboard plugin's on-screen keyboard is open
+    function syncVisibility() {
+        setVisibilityOverride(!root.inlineKeyboardOpen);
+        if (root.inlineKeyboardOpen)
+            root.closePopout();
+    }
+    onInlineKeyboardOpenChanged: syncVisibility()
+
+    Connections {
+        target: PluginService
+        function onGlobalVarChanged(pluginId, varName) {
+            if (pluginId === "inlineKeyboard" && varName === "open")
+                root.inlineKeyboardOpen = PluginService.getGlobalVar("inlineKeyboard", "open", false);
+        }
+    }
     readonly property color stateColor: active ? Theme.primary : Theme.surfaceVariantText
     readonly property int glyphSize: Theme.barIconSize(barThickness, -4, barConfig?.maximizeWidgetIcons, (barConfig?.iconScale ?? 1.0) * iconScale)
 
@@ -138,7 +155,10 @@ PluginComponent {
         onTriggered: root.poll()
     }
 
-    Component.onCompleted: root.bindTrayItem()
+    Component.onCompleted: {
+        root.bindTrayItem();
+        root.syncVisibility();
+    }
 
     function poll() {
         Proc.runCommand("fcitx5Indicator.pollState", ["fcitx5-remote"], (stdout, exitCode) => root.applyState(stdout, exitCode), 40, 3000, root);
